@@ -3,17 +3,18 @@ name: Build
 on:
   push:
     branches:
-      - master
+      - '**'
     tags:
       - 'version-[0-9]+.[0-9]+.[0-9]+'
   pull_request:
     branches:
       - master
+  workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.ref == 'refs/heads/master' && format('{0}-{1}', github.workflow, github.ref) || github.run_id }}
+  group: ${{ github.repository == 'derceg/explorerplusplus' && github.ref == 'refs/heads/master' && format('{0}-{1}', github.workflow, github.ref) || github.run_id }}
 
 jobs:
   before-build:
@@ -52,6 +53,10 @@ jobs:
               $releaseChannel = 'stable'
               break
             }
+          }
+
+          if ($env:GITHUB_REPOSITORY -ne 'derceg/explorerplusplus' -or $env:GITHUB_EVENT_NAME -ne 'push') {
+            $deploymentEnvironment = ''
           }
 
           "deployment-environment=$deploymentEnvironment" >> $env:GITHUB_OUTPUT
