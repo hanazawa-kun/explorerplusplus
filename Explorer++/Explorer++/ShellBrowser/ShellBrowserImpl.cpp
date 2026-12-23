@@ -103,9 +103,6 @@ ShellBrowserImpl::ShellBrowserImpl(const FolderSettings &folderSettings,
 	m_columnThreadPool(1, std::bind(CoInitializeEx, nullptr, COINIT_APARTMENTTHREADED),
 		CoUninitialize),
 	m_columnResultIDCounter(0),
-	m_thumbnailThreadPool(1, std::bind(CoInitializeEx, nullptr, COINIT_APARTMENTTHREADED),
-		CoUninitialize),
-	m_thumbnailResultIDCounter(0),
 	m_infoTipsThreadPool(1, std::bind(CoInitializeEx, nullptr, COINIT_APARTMENTTHREADED),
 		CoUninitialize),
 	m_infoTipResultIDCounter(0),
@@ -162,10 +159,10 @@ ShellBrowserImpl::~ShellBrowserImpl()
 		m_clipboardStore->FlushDataObject();
 	}
 
+	m_directoryState.thumbnailStopSource.reset();
 	DestroyWindow(m_listView);
 
 	m_columnThreadPool.clear_queue();
-	m_thumbnailThreadPool.clear_queue();
 	m_infoTipsThreadPool.clear_queue();
 }
 
@@ -254,6 +251,18 @@ void ShellBrowserImpl::SetAutoArrangeEnabled(bool enabled)
 	m_folderSettings.autoArrangeEnabled = enabled;
 
 	ListViewHelper::SetAutoArrange(m_listView, m_folderSettings.autoArrangeEnabled);
+
+	if (IsThumbnailsViewMode(m_folderSettings.viewMode))
+	{
+		if (enabled)
+		{
+			ScheduleThumbnailColumnFit();
+		}
+		else
+		{
+			ListView_SetIconSpacing(m_listView, -1, -1);
+		}
+	}
 }
 
 void ShellBrowserImpl::ArrangeIcons()
@@ -323,6 +332,7 @@ will need to be initialized. */
 void ShellBrowserImpl::SetViewModeInternal(ViewMode viewMode)
 {
 	DWORD dwStyle;
+	int thumbnailShellImageListType = 0;
 
 	ListView_SetImageList(m_listView, nullptr, LVSIL_SMALL);
 	ListView_SetImageList(m_listView, nullptr, LVSIL_NORMAL);
@@ -408,23 +418,20 @@ void ShellBrowserImpl::SetViewModeInternal(ViewMode viewMode)
 
 	case ViewMode::ExtraLargeThumbnails:
 		dwStyle = LV_VIEW_ICON;
-		m_thumbnailItemWidth = 256;
-		m_thumbnailItemHeight = 256;
-		SetupThumbnailsView(SHIL_JUMBO);
+		m_thumbnailItemSize = 256;
+		thumbnailShellImageListType = SHIL_JUMBO;
 		break;
 
 	case ViewMode::LargeThumbnails:
 		dwStyle = LV_VIEW_ICON;
-		m_thumbnailItemWidth = 128;
-		m_thumbnailItemHeight = 128;
-		SetupThumbnailsView(SHIL_EXTRALARGE);
+		m_thumbnailItemSize = 128;
+		thumbnailShellImageListType = SHIL_EXTRALARGE;
 		break;
 
 	case ViewMode::Thumbnails:
 		dwStyle = LV_VIEW_ICON;
-		m_thumbnailItemWidth = 64;
-		m_thumbnailItemHeight = 64;
-		SetupThumbnailsView(SHIL_LARGE);
+		m_thumbnailItemSize = 64;
+		thumbnailShellImageListType = SHIL_LARGE;
 		break;
 
 	default:
@@ -448,6 +455,15 @@ void ShellBrowserImpl::SetViewModeInternal(ViewMode viewMode)
 	m_folderSettings.viewMode = viewMode;
 
 	SendMessage(m_listView, LVM_SETVIEW, dwStyle, 0);
+
+	if (IsThumbnailsViewMode(viewMode))
+	{
+		SetupThumbnailsView(thumbnailShellImageListType);
+	}
+	else if (IsThumbnailsViewMode(previousViewMode))
+	{
+		InvalidateAllItemImages();
+	}
 
 	if (previousViewMode != ViewMode::Details && viewMode == ViewMode::Details)
 	{

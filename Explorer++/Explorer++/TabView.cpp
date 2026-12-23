@@ -758,7 +758,10 @@ void TabView::UpdateDpiDependentResources()
 void TabView::OnPaint()
 {
 	DoubleBufferedPaint doubleBufferedPaint(GetHWND());
-	Paint(doubleBufferedPaint.GetMemoryDC(), doubleBufferedPaint.GetPaintRect());
+	if (auto dc = doubleBufferedPaint.GetDrawingDC())
+	{
+		Paint(dc, doubleBufferedPaint.GetPaintRect());
+	}
 }
 
 void TabView::Paint(HDC hdc, const RECT &paintRect)

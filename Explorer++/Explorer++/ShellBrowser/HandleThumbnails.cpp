@@ -4,43 +4,81 @@
 
 #include "stdafx.h"
 #include "ShellBrowserImpl.h"
-#include "ItemData.h"
-#include "ViewModes.h"
-#include <wil/com.h>
-#include <commoncontrols.h>
+#include "AppServices.h"
+#include "IconFetcher.h"
+#include "RuntimeHelper.h"
+#include "../Helper/DpiCompatibility.h"
 #include <thumbcache.h>
-#include <list>
 
-#define THUMBNAIL_TYPE_ICON 0
-#define THUMBNAIL_TYPE_EXTRACTED 1
+namespace
+{
+
+wil::unique_hbitmap GetThumbnail(PCIDLIST_ABSOLUTE pidl, UINT thumbnailSize)
+{
+	wil::com_ptr_nothrow<IShellItem> shellItem;
+	if (FAILED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&shellItem))))
+	{
+		return nullptr;
+	}
+
+	wil::com_ptr_nothrow<IThumbnailCache> thumbnailCache;
+	if (FAILED(CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER,
+			IID_PPV_ARGS(&thumbnailCache))))
+	{
+		return nullptr;
+	}
+
+	wil::com_ptr_nothrow<ISharedBitmap> sharedBitmap;
+	if (FAILED(thumbnailCache->GetThumbnail(shellItem.get(), thumbnailSize,
+			WTS_EXTRACT | WTS_SCALETOREQUESTEDSIZE, &sharedBitmap, nullptr, nullptr)))
+	{
+		return nullptr;
+	}
+
+	HBITMAP bitmap;
+	if (FAILED(sharedBitmap->GetSharedBitmap(&bitmap)))
+	{
+		return nullptr;
+	}
+
+	// The original bitmap is owned by ISharedBitmap.
+	return wil::unique_hbitmap(
+		static_cast<HBITMAP>(CopyImage(bitmap, IMAGE_BITMAP, 0, 0, LR_DEFAULTCOLOR)));
+}
+
+}
 
 void ShellBrowserImpl::SetupThumbnailsView(int shellImageListType)
 {
-	// This will be used in cases where the thumbnail hasn't been retrieved yet and the standard
-	// icon needs to be shown instead.
-	IImageList *imageList = nullptr;
-	FAIL_FAST_IF_FAILED(SHGetImageList(shellImageListType, IID_PPV_ARGS(&imageList)));
-	m_directoryState.thumbnailsShellImageList = reinterpret_cast<HIMAGELIST>(imageList);
-
-	int numItems = ListView_GetItemCount(m_listView);
 	m_directoryState.thumbnailsImageList.reset(
-		ImageList_Create(m_thumbnailItemWidth, m_thumbnailItemHeight, ILC_COLOR32, numItems, 10));
-	ListView_SetImageList(m_listView, m_directoryState.thumbnailsImageList.get(), LVSIL_NORMAL);
+		ImageList_Create(m_thumbnailItemSize, m_thumbnailItemSize, ILC_COLOR32, 2, 32));
+	SHGetImageList(shellImageListType, IID_PPV_ARGS(&m_directoryState.thumbnailsShellImageList));
 
+	auto *iconFetcher = m_appServices->GetIconFetcher();
+	m_directoryState.thumbnailFileIcon =
+		GetThumbnailIconIndex(iconFetcher->GetDefaultIconIndex(DefaultIconType::File));
+	m_directoryState.thumbnailFolderIcon =
+		GetThumbnailIconIndex(iconFetcher->GetDefaultIconIndex(DefaultIconType::Folder));
+	m_directoryState.thumbnailStopSource = std::make_unique<ScopedStopSource>();
+
+	ListView_SetExtendedListViewStyleEx(m_listView, LVS_EX_DOUBLEBUFFER, LVS_EX_DOUBLEBUFFER);
+	ListView_SetImageList(m_listView, m_directoryState.thumbnailsImageList.get(), LVSIL_NORMAL);
 	InvalidateAllItemImages();
+	ScheduleThumbnailColumnFit();
 }
 
 void ShellBrowserImpl::RemoveThumbnailsView()
 {
-	m_thumbnailThreadPool.clear_queue();
-	m_thumbnailResults.clear();
-
-	InvalidateAllItemImages();
+	m_directoryState.thumbnailStopSource.reset();
+	m_directoryState.thumbnailRequests.clear();
+	m_directoryState.thumbnailIconIndices.clear();
 
 	ListView_SetImageList(m_listView, nullptr, LVSIL_NORMAL);
-
-	m_directoryState.thumbnailsShellImageList = nullptr;
 	m_directoryState.thumbnailsImageList.reset();
+	m_directoryState.thumbnailsShellImageList.reset();
+
+	ListView_SetIconSpacing(m_listView, -1, -1);
+	ListView_SetExtendedListViewStyleEx(m_listView, LVS_EX_DOUBLEBUFFER, 0);
 }
 
 void ShellBrowserImpl::InvalidateAllItemImages()
@@ -49,242 +87,233 @@ void ShellBrowserImpl::InvalidateAllItemImages()
 
 	for (int i = 0; i < numItems; i++)
 	{
-		LVITEM lvItem;
-		lvItem.mask = LVIF_IMAGE;
-		lvItem.iItem = i;
-		lvItem.iSubItem = 0;
-		lvItem.iImage = I_IMAGECALLBACK;
-		ListView_SetItem(m_listView, &lvItem);
+		InvalidateIconForItem(i);
 	}
 }
 
-void ShellBrowserImpl::QueueThumbnailTask(int internalIndex)
+void ShellBrowserImpl::ScheduleThumbnailColumnFit()
 {
-	int thumbnailResultID = m_thumbnailResultIDCounter++;
+	if (!m_thumbnailColumnFitPending && IsThumbnailsViewMode(m_folderSettings.viewMode)
+		&& m_folderSettings.autoArrangeEnabled && m_directoryState.thumbnailsImageList)
+	{
+		// Let the control finish updating its scrollbars before reading the client width.
+		m_thumbnailColumnFitPending =
+			PostMessage(m_listView, WM_APP_FIT_THUMBNAIL_COLUMNS, 0, 0) != FALSE;
+	}
+}
 
-	BasicItemInfo_t basicItemInfo = getBasicItemInfo(internalIndex);
+void ShellBrowserImpl::FitThumbnailColumns()
+{
+	if (!IsThumbnailsViewMode(m_folderSettings.viewMode) || !m_folderSettings.autoArrangeEnabled
+		|| !m_directoryState.thumbnailsImageList)
+	{
+		return;
+	}
 
-	auto result = m_thumbnailThreadPool.push(
-		[listView = m_listView, thumbnailResultID, internalIndex, basicItemInfo,
-			thumbnailSize = m_thumbnailItemWidth](int id) -> std::optional<ThumbnailResult_t>
+	RECT rect;
+	if (!GetClientRect(m_listView, &rect) || rect.right <= 0)
+	{
+		return;
+	}
+
+	int width = rect.right;
+	int padding = DpiCompatibility::GetInstance().ScaleValue(m_listView, 16);
+	int columns = std::max(1, width / (m_thumbnailItemSize + padding));
+	int spacing = std::max(m_thumbnailItemSize, width / columns);
+	auto currentSpacing = ListView_GetItemSpacing(m_listView, FALSE);
+
+	if (spacing != LOWORD(currentSpacing))
+	{
+		ListView_SetIconSpacing(m_listView, spacing, HIWORD(currentSpacing));
+		ListView_Arrange(m_listView, LVA_DEFAULT);
+	}
+}
+
+int ShellBrowserImpl::RequestThumbnail(int itemIndex, int internalIndex)
+{
+	auto item = m_itemInfoMap.find(internalIndex);
+	if (item == m_itemInfoMap.end() || !m_directoryState.thumbnailStopSource
+		|| !m_directoryState.thumbnailsImageList)
+	{
+		return I_IMAGENONE;
+	}
+
+	auto [request, inserted] =
+		m_directoryState.thumbnailRequests.try_emplace(internalIndex, m_thumbnailRequestId);
+	if (inserted)
+	{
+		++m_thumbnailRequestId;
+		RetrieveThumbnail(m_weakPtrFactory.GetWeakPtr(), item->second.pidlComplete, itemIndex,
+			internalIndex, request->second);
+	}
+
+	return WI_IsFlagSet(item->second.wfd.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY)
+		? m_directoryState.thumbnailFolderIcon
+		: m_directoryState.thumbnailFileIcon;
+}
+
+concurrencpp::null_result ShellBrowserImpl::RetrieveThumbnail(WeakPtr<ShellBrowserImpl> weakSelf,
+	PidlAbsolute pidl, int itemIndex, int internalIndex, uint64_t requestId)
+{
+	auto *runtime = weakSelf->m_appServices->GetRuntime();
+	auto stopToken = weakSelf->m_directoryState.thumbnailStopSource->GetToken();
+	int thumbnailSize = weakSelf->m_thumbnailItemSize;
+
+	co_await ResumeOnComStaThread(runtime);
+
+	if (stopToken.stop_requested())
+	{
+		co_return;
+	}
+
+	auto bitmap = GetThumbnail(pidl.Raw(), thumbnailSize);
+	int iconIndex = -1;
+	if (!bitmap && !stopToken.stop_requested())
+	{
+		SHFILEINFO info = {};
+		if (SHGetFileInfo(reinterpret_cast<LPCTSTR>(pidl.Raw()), 0, &info, sizeof(info),
+				SHGFI_PIDL | SHGFI_SYSICONINDEX))
 		{
-			UNREFERENCED_PARAMETER(id);
+			iconIndex = info.iIcon;
+		}
+	}
 
-			auto bitmap = GetThumbnail(basicItemInfo.pidlComplete.get(), thumbnailSize,
-				WTS_EXTRACT | WTS_SCALETOREQUESTEDSIZE);
+	if (stopToken.stop_requested())
+	{
+		co_return;
+	}
 
-			if (!bitmap)
+	co_await ResumeOnUiThread(runtime);
+
+	if (!stopToken.stop_requested() && weakSelf)
+	{
+		weakSelf->ProcessThumbnailResult(itemIndex, internalIndex, requestId, bitmap.get(),
+			iconIndex);
+	}
+}
+
+void ShellBrowserImpl::ProcessThumbnailResult(int itemIndex, int internalIndex, uint64_t requestId,
+	HBITMAP bitmap, int iconIndex)
+{
+	auto request = m_directoryState.thumbnailRequests.find(internalIndex);
+	if (request == m_directoryState.thumbnailRequests.end() || request->second != requestId)
+	{
+		return;
+	}
+
+	m_directoryState.thumbnailRequests.erase(request);
+
+	LVITEM item = {};
+	item.mask = LVIF_PARAM;
+	item.iItem = itemIndex;
+	if (!ListView_GetItem(m_listView, &item) || item.lParam != internalIndex)
+	{
+		auto index = LocateItemByInternalIndex(internalIndex);
+		if (!index)
+		{
+			return;
+		}
+
+		item.iItem = *index;
+	}
+
+	int imageIndex =
+		bitmap ? AddThumbnailImage(bitmap, nullptr, {}) : GetThumbnailIconIndex(iconIndex);
+	if (imageIndex >= 0)
+	{
+		item.mask = LVIF_IMAGE;
+		item.iImage = imageIndex;
+		ListView_SetItem(m_listView, &item);
+	}
+}
+
+int ShellBrowserImpl::GetThumbnailIconIndex(int shellIconIndex)
+{
+	auto *imageList = m_directoryState.thumbnailsShellImageList.get();
+	if (!imageList || shellIconIndex < 0)
+	{
+		return I_IMAGENONE;
+	}
+
+	auto cached = m_directoryState.thumbnailIconIndices.find(shellIconIndex);
+	if (cached != m_directoryState.thumbnailIconIndices.end())
+	{
+		return cached->second;
+	}
+
+	int width;
+	int height;
+	wil::unique_hicon icon;
+	if (FAILED(imageList->GetIconSize(&width, &height))
+		|| FAILED(imageList->GetIcon(shellIconIndex, ILD_NORMAL, icon.put())))
+	{
+		return I_IMAGENONE;
+	}
+
+	int index = AddThumbnailImage(nullptr, icon.get(), { width, height });
+	if (index >= 0)
+	{
+		m_directoryState.thumbnailIconIndices.emplace(shellIconIndex, index);
+	}
+
+	return index;
+}
+
+int ShellBrowserImpl::AddThumbnailImage(HBITMAP thumbnail, HICON icon, SIZE iconSize) const
+{
+	auto imageList = m_directoryState.thumbnailsImageList.get();
+	if (!imageList)
+	{
+		return I_IMAGENONE;
+	}
+
+	auto dc = wil::GetDC(m_listView);
+	wil::unique_hdc backingDC(dc ? CreateCompatibleDC(dc.get()) : nullptr);
+	wil::unique_hbitmap backingBitmap(
+		dc ? CreateCompatibleBitmap(dc.get(), m_thumbnailItemSize, m_thumbnailItemSize) : nullptr);
+	wil::unique_hbrush background(CreateSolidBrush(ListView_GetBkColor(m_listView)));
+	if (!backingDC || !backingBitmap || !background)
+	{
+		return I_IMAGENONE;
+	}
+
+	{
+		auto selectBacking = wil::SelectObject(backingDC.get(), backingBitmap.get());
+		RECT rect = { 0, 0, m_thumbnailItemSize, m_thumbnailItemSize };
+		if (!selectBacking || !FillRect(backingDC.get(), &rect, background.get()))
+		{
+			return I_IMAGENONE;
+		}
+
+		if (thumbnail)
+		{
+			wil::unique_hdc thumbnailDC(CreateCompatibleDC(backingDC.get()));
+			BITMAP bitmap;
+			if (!thumbnailDC || !GetObject(thumbnail, sizeof(bitmap), &bitmap))
 			{
-				return std::nullopt;
+				return I_IMAGENONE;
 			}
 
-			PostMessage(listView, WM_APP_THUMBNAIL_RESULT_READY, thumbnailResultID, 0);
-
-			ThumbnailResult_t result;
-			result.itemInternalIndex = internalIndex;
-			result.bitmap = std::move(bitmap);
-
-			return result;
-		});
-
-	m_thumbnailResults.insert({ thumbnailResultID, std::move(result) });
-}
-
-std::optional<int> ShellBrowserImpl::GetCachedThumbnailIndex(const ItemInfo_t &itemInfo)
-{
-	auto bitmap = GetThumbnail(itemInfo.pidlComplete.Raw(), m_thumbnailItemWidth,
-		WTS_INCACHEONLY | WTS_SCALETOREQUESTEDSIZE);
-
-	if (!bitmap)
-	{
-		return std::nullopt;
+			auto selectThumbnail = wil::SelectObject(thumbnailDC.get(), thumbnail);
+			if (!selectThumbnail
+				|| !BitBlt(backingDC.get(), (m_thumbnailItemSize - bitmap.bmWidth) / 2,
+					(m_thumbnailItemSize - bitmap.bmHeight) / 2, bitmap.bmWidth, bitmap.bmHeight,
+					thumbnailDC.get(), 0, 0, SRCCOPY))
+			{
+				return I_IMAGENONE;
+			}
+		}
+		else
+		{
+			int width = std::min<int>(iconSize.cx, m_thumbnailItemSize);
+			int height = std::min<int>(iconSize.cy, m_thumbnailItemSize);
+			if (!DrawIconEx(backingDC.get(), (m_thumbnailItemSize - width) / 2,
+					(m_thumbnailItemSize - height) / 2, icon, width, height, 0, nullptr, DI_NORMAL))
+			{
+				return I_IMAGENONE;
+			}
+		}
 	}
 
-	return GetExtractedThumbnail(bitmap.get());
-}
-
-wil::unique_hbitmap ShellBrowserImpl::GetThumbnail(PCIDLIST_ABSOLUTE pidl, UINT thumbnailSize,
-	WTS_FLAGS flags)
-{
-	wil::com_ptr_nothrow<IShellItem> shellItem;
-	HRESULT hr = SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&shellItem));
-
-	if (FAILED(hr))
-	{
-		return nullptr;
-	}
-
-	wil::com_ptr_nothrow<IThumbnailCache> thumbnailCache;
-	hr = CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER,
-		IID_PPV_ARGS(&thumbnailCache));
-
-	if (FAILED(hr))
-	{
-		return nullptr;
-	}
-
-	wil::com_ptr_nothrow<ISharedBitmap> sharedBitmap;
-	hr = thumbnailCache->GetThumbnail(shellItem.get(), thumbnailSize, flags, &sharedBitmap, nullptr,
-		nullptr);
-
-	if (FAILED(hr))
-	{
-		return nullptr;
-	}
-
-	HBITMAP bitmap;
-	hr = sharedBitmap->GetSharedBitmap(&bitmap);
-
-	if (FAILED(hr))
-	{
-		return nullptr;
-	}
-
-	// Note that the bitmap is copied here, since it's owned by the ISharedBitmap instance. As soon
-	// as that instance is destroyed, the bitmap will be destroyed.
-	return wil::unique_hbitmap(
-		reinterpret_cast<HBITMAP>(CopyImage(bitmap, IMAGE_BITMAP, 0, 0, LR_DEFAULTCOLOR)));
-}
-
-void ShellBrowserImpl::ProcessThumbnailResult(int thumbnailResultId)
-{
-	auto itr = m_thumbnailResults.find(thumbnailResultId);
-
-	if (itr == m_thumbnailResults.end())
-	{
-		return;
-	}
-
-	if (!IsThumbnailsViewMode(m_folderSettings.viewMode))
-	{
-		return;
-	}
-
-	auto result = itr->second.get();
-
-	if (!result)
-	{
-		// Thumbnail lookup failed.
-		return;
-	}
-
-	int imageIndex = GetExtractedThumbnail(result->bitmap.get());
-
-	auto index = LocateItemByInternalIndex(result->itemInternalIndex);
-
-	if (!index)
-	{
-		return;
-	}
-
-	LVITEM lvItem;
-	lvItem.mask = LVIF_IMAGE;
-	lvItem.iItem = *index;
-	lvItem.iSubItem = 0;
-	lvItem.iImage = imageIndex;
-	ListView_SetItem(m_listView, &lvItem);
-}
-
-/* Draws a thumbnail based on an items icon. */
-int ShellBrowserImpl::GetIconThumbnail(int iInternalIndex) const
-{
-	return GetThumbnailInternal(THUMBNAIL_TYPE_ICON, iInternalIndex, nullptr);
-}
-
-/* Draws an items extracted thumbnail. */
-int ShellBrowserImpl::GetExtractedThumbnail(HBITMAP hThumbnailBitmap) const
-{
-	return GetThumbnailInternal(THUMBNAIL_TYPE_EXTRACTED, 0, hThumbnailBitmap);
-}
-
-int ShellBrowserImpl::GetThumbnailInternal(int iType, int iInternalIndex,
-	HBITMAP hThumbnailBitmap) const
-{
-	HDC hdc;
-	HDC hdcBacking;
-	HBITMAP hBackingBitmap;
-	HBITMAP hBackingBitmapOld;
-	HIMAGELIST himl;
-	HBRUSH hbr;
-	int iImage;
-
-	hdc = GetDC(m_listView);
-	hdcBacking = CreateCompatibleDC(hdc);
-
-	/* Backing bitmap. */
-	hBackingBitmap = CreateCompatibleBitmap(hdc, m_thumbnailItemWidth, m_thumbnailItemHeight);
-	hBackingBitmapOld = (HBITMAP) SelectObject(hdcBacking, hBackingBitmap);
-
-	/* Set the background of the new bitmap to be the same color as the
-	background in the listview. */
-	hbr = CreateSolidBrush(ListView_GetBkColor(m_listView));
-	RECT rect = { 0, 0, m_thumbnailItemWidth, m_thumbnailItemHeight };
-	FillRect(hdcBacking, &rect, hbr);
-
-	if (iType == THUMBNAIL_TYPE_ICON)
-	{
-		DrawIconThumbnailInternal(hdcBacking, iInternalIndex);
-	}
-	else if (iType == THUMBNAIL_TYPE_EXTRACTED)
-	{
-		DrawThumbnailInternal(hdcBacking, hThumbnailBitmap);
-	}
-
-	/* Clean up...
-	Everything EXCEPT the backing bitmap should be
-	deleted here (at the very least, the backing
-	bitmap needs to be selected out of its DC). */
-	SelectObject(hdcBacking, hBackingBitmapOld);
-	DeleteDC(hdcBacking);
-	ReleaseDC(m_listView, hdc);
-
-	/* Add the new bitmap to the imagelist. */
-	himl = ListView_GetImageList(m_listView, LVSIL_NORMAL);
-	iImage = ImageList_Add(himl, hBackingBitmap, nullptr);
-
-	/* Now delete the backing bitmap. */
-	DeleteObject(hBackingBitmap);
-
-	return iImage;
-}
-
-void ShellBrowserImpl::DrawIconThumbnailInternal(HDC hdcBacking, int iInternalIndex) const
-{
-	HICON hIcon;
-	SHFILEINFO shfi;
-	int iIconWidth;
-	int iIconHeight;
-
-	SHGetFileInfo((LPCTSTR) m_itemInfoMap.at(iInternalIndex).pidlComplete.Raw(), 0, &shfi,
-		sizeof(shfi), SHGFI_PIDL | SHGFI_SYSICONINDEX);
-
-	hIcon = ImageList_GetIcon(m_directoryState.thumbnailsShellImageList, shfi.iIcon, ILD_NORMAL);
-
-	ImageList_GetIconSize(m_directoryState.thumbnailsShellImageList, &iIconWidth, &iIconHeight);
-
-	DrawIconEx(hdcBacking, (m_thumbnailItemWidth - iIconWidth) / 2,
-		(m_thumbnailItemHeight - iIconHeight) / 2, hIcon, 0, 0, 0, nullptr, DI_NORMAL);
-	DestroyIcon(hIcon);
-}
-
-void ShellBrowserImpl::DrawThumbnailInternal(HDC hdcBacking, HBITMAP hThumbnailBitmap) const
-{
-	HDC hdcThumbnail;
-	HBITMAP hThumbnailBitmapOld;
-	BITMAP bm;
-
-	/* Thumbnail bitmap. */
-	hdcThumbnail = CreateCompatibleDC(hdcBacking);
-	hThumbnailBitmapOld = (HBITMAP) SelectObject(hdcThumbnail, hThumbnailBitmap);
-
-	GetObject(hThumbnailBitmap, sizeof(BITMAP), &bm);
-
-	/* Now, draw the thumbnail bitmap (in its centered position)
-	directly on top of the new bitmap. */
-	BitBlt(hdcBacking, (m_thumbnailItemWidth - bm.bmWidth) / 2,
-		(m_thumbnailItemHeight - bm.bmHeight) / 2, m_thumbnailItemWidth, m_thumbnailItemHeight,
-		hdcThumbnail, 0, 0, SRCCOPY);
-
-	SelectObject(hdcThumbnail, hThumbnailBitmapOld);
-	DeleteDC(hdcThumbnail);
+	return ImageList_Add(imageList, backingBitmap.get(), nullptr);
 }

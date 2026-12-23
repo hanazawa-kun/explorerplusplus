@@ -87,8 +87,8 @@ void ShellBrowserImpl::ClearPendingResults()
 	m_columnThreadPool.clear_queue();
 	m_columnResults.clear();
 
-	m_thumbnailThreadPool.clear_queue();
-	m_thumbnailResults.clear();
+	m_directoryState.thumbnailStopSource.reset();
+	m_directoryState.thumbnailRequests.clear();
 
 	m_infoTipsThreadPool.clear_queue();
 	m_infoTipResults.clear();
@@ -105,6 +105,11 @@ void ShellBrowserImpl::ResetFolderState()
 {
 	ListView_SetImageList(m_listView, nullptr, LVSIL_SMALL);
 	ListView_SetImageList(m_listView, nullptr, LVSIL_NORMAL);
+
+	if (IsThumbnailsViewMode(m_folderSettings.viewMode))
+	{
+		ListView_SetIconSpacing(m_listView, -1, -1);
+	}
 
 	ListView_RemoveAllGroups(m_listView);
 

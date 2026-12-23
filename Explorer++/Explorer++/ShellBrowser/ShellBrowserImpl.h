@@ -34,7 +34,7 @@
 #include <concurrencpp/concurrencpp.h>
 #include <wil/com.h>
 #include <wil/resource.h>
-#include <thumbcache.h>
+#include <commoncontrols.h>
 #include <future>
 #include <memory>
 #include <optional>
@@ -233,12 +233,6 @@ private:
 		std::wstring columnText;
 	};
 
-	struct ThumbnailResult_t
-	{
-		int itemInternalIndex;
-		wil::unique_hbitmap bitmap;
-	};
-
 	struct InfoTipResult
 	{
 		int itemInternalIndex;
@@ -346,10 +340,13 @@ private:
 
 		mutable std::unordered_map<int, ULONGLONG> cachedFolderSizes;
 
-		// Thumbnails
-		// The first imagelist will be used to retrieve item icons in thumbnails mode.
-		HIMAGELIST thumbnailsShellImageList = nullptr;
+		std::unique_ptr<ScopedStopSource> thumbnailStopSource;
+		wil::com_ptr_nothrow<IImageList> thumbnailsShellImageList;
 		wil::unique_himagelist thumbnailsImageList;
+		std::unordered_map<int, int> thumbnailIconIndices;
+		std::unordered_map<int, uint64_t> thumbnailRequests;
+		int thumbnailFileIcon = I_IMAGENONE;
+		int thumbnailFolderIcon = I_IMAGENONE;
 
 		ListViewGroupSet groups;
 
@@ -377,7 +374,7 @@ private:
 	};
 
 	static const UINT WM_APP_COLUMN_RESULT_READY = WM_APP + 150;
-	static const UINT WM_APP_THUMBNAIL_RESULT_READY = WM_APP + 151;
+	static const UINT WM_APP_FIT_THUMBNAIL_COLUMNS = WM_APP + 151;
 	static const UINT WM_APP_INFO_TIP_READY = WM_APP + 152;
 
 	ShellBrowserImpl(const FolderSettings &folderSettings, const FolderColumns *initialColumns,
@@ -604,19 +601,18 @@ private:
 	void ProcessIconResult(int internalIndex, int iconIndex, int overlayIndex);
 
 	/* Thumbnails view. */
-	void QueueThumbnailTask(int internalIndex);
-	std::optional<int> GetCachedThumbnailIndex(const ItemInfo_t &itemInfo);
-	static wil::unique_hbitmap GetThumbnail(PCIDLIST_ABSOLUTE pidl, UINT thumbnailSize,
-		WTS_FLAGS flags);
-	void ProcessThumbnailResult(int thumbnailResultId);
+	int RequestThumbnail(int itemIndex, int internalIndex);
+	static concurrencpp::null_result RetrieveThumbnail(WeakPtr<ShellBrowserImpl> weakSelf,
+		PidlAbsolute pidl, int itemIndex, int internalIndex, uint64_t requestId);
+	void ProcessThumbnailResult(int itemIndex, int internalIndex, uint64_t requestId,
+		HBITMAP bitmap, int iconIndex);
 	void SetupThumbnailsView(int shellImageListType);
 	void RemoveThumbnailsView();
 	void InvalidateAllItemImages();
-	int GetIconThumbnail(int iInternalIndex) const;
-	int GetExtractedThumbnail(HBITMAP hThumbnailBitmap) const;
-	int GetThumbnailInternal(int iType, int iInternalIndex, HBITMAP hThumbnailBitmap) const;
-	void DrawIconThumbnailInternal(HDC hdcBacking, int iInternalIndex) const;
-	void DrawThumbnailInternal(HDC hdcBacking, HBITMAP hThumbnailBitmap) const;
+	void ScheduleThumbnailColumnFit();
+	void FitThumbnailColumns();
+	int GetThumbnailIconIndex(int shellIconIndex);
+	int AddThumbnailImage(HBITMAP thumbnail, HICON icon, SIZE iconSize) const;
 
 	/* Tiles view. */
 	void InsertTileViewColumns();
@@ -689,10 +685,6 @@ private:
 	std::unordered_map<int, std::future<ColumnResult_t>> m_columnResults;
 	int m_columnResultIDCounter;
 
-	ctpl::thread_pool m_thumbnailThreadPool;
-	std::unordered_map<int, std::future<std::optional<ThumbnailResult_t>>> m_thumbnailResults;
-	int m_thumbnailResultIDCounter;
-
 	ctpl::thread_pool m_infoTipsThreadPool;
 	std::unordered_map<int, std::future<std::optional<InfoTipResult>>> m_infoTipResults;
 	int m_infoTipResultIDCounter;
@@ -716,8 +708,9 @@ private:
 	unique_shell_window_cookie m_shellWindowCookie;
 
 	/* Thumbnails. */
-	int m_thumbnailItemWidth;
-	int m_thumbnailItemHeight;
+	int m_thumbnailItemSize = 0;
+	uint64_t m_thumbnailRequestId = 0;
+	bool m_thumbnailColumnFitPending = false;
 
 	/* Column related data. */
 	FolderColumnSet m_activeFolderColumnSet;

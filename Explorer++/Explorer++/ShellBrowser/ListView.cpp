@@ -158,9 +158,14 @@ LRESULT ShellBrowserImpl::ListViewProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 		ProcessColumnResult(static_cast<int>(wParam));
 		break;
 
-	case WM_APP_THUMBNAIL_RESULT_READY:
-		ProcessThumbnailResult(static_cast<int>(wParam));
+	case WM_SIZE:
+		ScheduleThumbnailColumnFit();
 		break;
+
+	case WM_APP_FIT_THUMBNAIL_COLUMNS:
+		m_thumbnailColumnFitPending = false;
+		FitThumbnailColumns();
+		return 0;
 
 	case WM_APP_INFO_TIP_READY:
 		ProcessInfoTipResult(static_cast<int>(wParam));
@@ -595,34 +600,11 @@ void ShellBrowserImpl::OnListViewGetDisplayInfo(LPARAM lParam)
 
 	int internalIndex = static_cast<int>(plvItem->lParam);
 
-	/* Construct an image here using the items
-	actual icon. This image will be shown initially.
-	If the item also has a thumbnail image, this
-	will be found later, and will overwrite any
-	image settings made here.
-	Note that the initial icon image MUST be drawn
-	first, or else it may be possible for the
-	thumbnail to be drawn before the initial
-	image. */
 	if (IsThumbnailsViewMode(m_folderSettings.viewMode)
 		&& (plvItem->mask & LVIF_IMAGE) == LVIF_IMAGE)
 	{
-		const ItemInfo_t &itemInfo = m_itemInfoMap.at(internalIndex);
-		auto cachedThumbnailIndex = GetCachedThumbnailIndex(itemInfo);
-
-		if (cachedThumbnailIndex)
-		{
-			plvItem->iImage = *cachedThumbnailIndex;
-		}
-		else
-		{
-			plvItem->iImage = GetIconThumbnail(internalIndex);
-		}
-
+		plvItem->iImage = RequestThumbnail(plvItem->iItem, internalIndex);
 		plvItem->mask |= LVIF_DI_SETITEM;
-
-		QueueThumbnailTask(internalIndex);
-
 		return;
 	}
 
@@ -676,6 +658,11 @@ concurrencpp::null_result ShellBrowserImpl::RetrieveIcon(WeakPtr<ShellBrowserImp
 
 void ShellBrowserImpl::ProcessIconResult(int internalIndex, int iconIndex, int overlayIndex)
 {
+	if (IsThumbnailsViewMode(m_folderSettings.viewMode))
+	{
+		return;
+	}
+
 	auto index = LocateItemByInternalIndex(internalIndex);
 
 	if (!index)

@@ -162,7 +162,10 @@ void FoldersPaneView::OnCaptionMetricsChanged()
 void FoldersPaneView::OnPaint()
 {
 	DoubleBufferedPaint doubleBufferedPaint(GetHWND());
-	Paint(doubleBufferedPaint.GetMemoryDC(), doubleBufferedPaint.GetPaintRect());
+	if (auto dc = doubleBufferedPaint.GetDrawingDC())
+	{
+		Paint(dc, doubleBufferedPaint.GetPaintRect());
+	}
 }
 
 void FoldersPaneView::OnPrintClient(HDC hdc)
